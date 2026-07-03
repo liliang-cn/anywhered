@@ -70,6 +70,14 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad event", http.StatusBadRequest)
 		return
 	}
+	// Resolve the opaque tmux pane ($TMUX_PANE, e.g. "%3") to its session name so
+	// the app can attach the very same tmux session — every view (Terminals tab,
+	// session detail) then subscribes to one PTY rather than a parallel stream.
+	if e.TmuxPane != "" && e.TmuxSession == "" {
+		if name, err := tmux.SessionForPane(e.TmuxPane); err == nil {
+			e.TmuxSession = name
+		}
+	}
 	added := s.inbox.Add(e)
 	if s.pusher != nil {
 		switch added.Type {
@@ -103,13 +111,14 @@ func (s *Server) emitMenuChoice(src inbox.Event) {
 			continue
 		}
 		s.inbox.Add(inbox.Event{
-			Agent:     src.Agent,
-			Type:      "human_input_required",
-			SessionID: src.SessionID,
-			Cwd:       src.Cwd,
-			Summary:   mc.Question,
-			Options:   mc.Options,
-			TmuxPane:  src.TmuxPane,
+			Agent:       src.Agent,
+			Type:        "human_input_required",
+			SessionID:   src.SessionID,
+			Cwd:         src.Cwd,
+			Summary:     mc.Question,
+			Options:     mc.Options,
+			TmuxPane:    src.TmuxPane,
+			TmuxSession: src.TmuxSession,
 		})
 		return
 	}
@@ -515,10 +524,10 @@ func (s *Server) subscribe(ctx context.Context, cn *conn, runID string, since in
 // subscribeInbox streams the unified inbox: existing items first, then live.
 func (s *Server) subscribeInbox(ctx context.Context, cn *conn) {
 	ch, cancel := s.inbox.Subscribe(128)
-	for _, e := range s.inbox.Recent(100) {
-		ev := e
-		_ = cn.writeJSON(ctx, serverMsg{Type: "inbox", InboxEvent: &ev})
-	}
+	// Send the backlog as ONE snapshot (replace) rather than N appends: on a
+	// reconnect this avoids duplicating items, and the whole per-session-retained
+	// history arrives intact so an open conversation doesn't lose its older turns.
+	_ = cn.writeJSON(ctx, serverMsg{Type: "inbox_items", InboxItems: s.inbox.Recent(1500)})
 	go func() {
 		defer cancel()
 		for {

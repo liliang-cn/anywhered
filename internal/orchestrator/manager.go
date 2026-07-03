@@ -122,9 +122,8 @@ func (m *Manager) FollowUp(runID, prompt string) (*Run, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	run.beginFollowUp(sid, cancel)
-	m.publish(run, events.TypeUserPrompt, map[string]any{"text": prompt})
 	m.saveMeta(run)
-	go m.drive(ctx, run, prov, prompt)
+	go m.drive(ctx, run, prov, prompt) // drive() emits the user.prompt echo
 	return run, nil
 }
 
@@ -266,6 +265,11 @@ func parseRunNum(id string) int {
 func (m *Manager) drive(ctx context.Context, run *Run, prov cliagent.Provider, prompt string) {
 	defer run.closeTerminal()
 
+	// Echo the user's message first so every turn (initial create/resume AND
+	// follow-ups) shows the prompt in order, above the response it triggers.
+	if prompt != "" {
+		m.publish(run, events.TypeUserPrompt, map[string]any{"text": prompt})
+	}
 	m.publish(run, events.TypeRunStarted, map[string]any{"provider": run.Provider})
 
 	// HITL: stand up a per-run tool server exposing human.await. The provider

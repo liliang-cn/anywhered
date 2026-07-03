@@ -36,6 +36,25 @@ func SendKey(pane, key string) error {
 	return exec.Command("tmux", "send-keys", "-t", pane, key).Run()
 }
 
+// SessionForPane resolves the tmux session name that owns an opaque pane id
+// (e.g. "%3", as reported by $TMUX_PANE in a hook). Empty pane, no tmux, or a
+// pane that no longer exists → ("", error). The name it returns is exactly what
+// the client attaches with (`tmux new-session -A -s <name>`), so every view of
+// that session can share one PTY.
+func SessionForPane(pane string) (string, error) {
+	if pane == "" {
+		return "", fmt.Errorf("no pane")
+	}
+	if !Available() {
+		return "", fmt.Errorf("tmux not installed")
+	}
+	out, err := exec.Command("tmux", "display-message", "-t", pane, "-p", "#{session_name}").Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // Kill terminates a tmux session by name.
 func Kill(name string) error {
 	if !validName(name) {

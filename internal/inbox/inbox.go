@@ -16,18 +16,19 @@ import (
 
 // Event is one item in the unified feed.
 type Event struct {
-	ID         string    `json:"id"`
-	Seq        int64     `json:"seq"`
-	Agent      string    `json:"agent"` // claude-code, codex, ...
-	Type       string    `json:"type"`  // PreToolUse | PostToolUse | Notification | Stop | ...
-	SessionID  string    `json:"session_id,omitempty"`
-	Cwd        string    `json:"cwd,omitempty"`
-	Tool       string    `json:"tool,omitempty"`
-	Summary    string    `json:"summary,omitempty"`
-	Text       string    `json:"text,omitempty"`      // full assistant reply (Stop, from transcript)
-	TmuxPane   string    `json:"tmux_pane,omitempty"` // set when the agent runs inside tmux
-	Options    []string  `json:"options,omitempty"`   // choices, when Type == "human_input_required"
-	OccurredAt time.Time `json:"occurred_at"`
+	ID          string    `json:"id"`
+	Seq         int64     `json:"seq"`
+	Agent       string    `json:"agent"` // claude-code, codex, ...
+	Type        string    `json:"type"`  // PreToolUse | PostToolUse | Notification | Stop | ...
+	SessionID   string    `json:"session_id,omitempty"`
+	Cwd         string    `json:"cwd,omitempty"`
+	Tool        string    `json:"tool,omitempty"`
+	Summary     string    `json:"summary,omitempty"`
+	Text        string    `json:"text,omitempty"`         // full assistant reply (Stop, from transcript)
+	TmuxPane    string    `json:"tmux_pane,omitempty"`    // set when the agent runs inside tmux
+	TmuxSession string    `json:"tmux_session,omitempty"` // session name owning TmuxPane (resolved on ingest)
+	Options     []string  `json:"options,omitempty"`      // choices, when Type == "human_input_required"
+	OccurredAt  time.Time `json:"occurred_at"`
 }
 
 // PaneForSession returns the most recent tmux pane reported for a session id
@@ -46,7 +47,54 @@ func (b *Inbox) PaneForSession(sessionID string) string {
 	return ""
 }
 
-const capacity = 500
+const (
+	capacity   = 4000 // global safety cap
+	perSession = 250  // per-session cap so one busy session can't evict others' history
+)
+
+// trim enforces the per-session cap first (so a chatty session can't push another
+// session's history out of the buffer), then the global cap. Assumes b.mu held.
+func (b *Inbox) trim() {
+	counts := map[string]int{}
+	for _, e := range b.events {
+		if e.SessionID != "" {
+			counts[e.SessionID]++
+		}
+	}
+	drop := map[string]int{} // how many oldest of each over-cap session to skip
+	for sid, n := range counts {
+		if n > perSession {
+			drop[sid] = n - perSession
+		}
+	}
+	if len(drop) > 0 {
+		kept := make([]Event, 0, len(b.events))
+		for _, e := range b.events {
+			if e.SessionID != "" && drop[e.SessionID] > 0 {
+				drop[e.SessionID]--
+				continue
+			}
+			kept = append(kept, e)
+		}
+		b.events = kept
+	}
+	if len(b.events) > capacity {
+		b.events = b.events[len(b.events)-capacity:]
+	}
+}
+
+// EventsForSession returns every buffered event for one session (oldest→newest).
+func (b *Inbox) EventsForSession(sessionID string) []Event {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []Event
+	for _, e := range b.events {
+		if e.SessionID == sessionID {
+			out = append(out, e)
+		}
+	}
+	return out
+}
 
 // Inbox keeps a bounded history and fans new events out to subscribers.
 // When path is set the feed is persisted to disk so Local sessions survive a
@@ -136,9 +184,7 @@ func (b *Inbox) Add(e Event) Event {
 		e.OccurredAt = time.Now()
 	}
 	b.events = append(b.events, e)
-	if len(b.events) > capacity {
-		b.events = b.events[len(b.events)-capacity:]
-	}
+	b.trim()
 	subs := make([]chan Event, 0, len(b.subs))
 	for ch := range b.subs {
 		subs = append(subs, ch)

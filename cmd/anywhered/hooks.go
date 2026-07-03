@@ -63,7 +63,12 @@ func runHook(eventName, agent string) {
 	if eventName == "Stop" || eventName == "SubagentStop" {
 		txt := hev.LastAssistant // codex provides this inline
 		if txt == "" {
-			txt, _ = hooks.LastAssistantText(hev.TranscriptPath) // claude: read transcript
+			// ALL assistant text since the last real user prompt — not just the
+			// final message — so the app shows everything the model said this turn.
+			txt, _ = assistantTurnText(hev.TranscriptPath)
+			if txt == "" {
+				txt, _ = hooks.LastAssistantText(hev.TranscriptPath) // fallback
+			}
 		}
 		if txt != "" {
 			ev.Text = txt
@@ -87,6 +92,91 @@ func runHook(eventName, agent string) {
 		resp.Body.Close()
 	}
 	// Always succeed so we never block the agent.
+}
+
+// assistantTurnText reads a Claude Code JSONL transcript and returns ALL of the
+// assistant's text for the latest turn — every text block across every assistant
+// message since the last real user prompt (tool_result-only user lines don't
+// count), joined in order. This is what makes the app show the model's full
+// running commentary, not just its final sentence.
+func assistantTurnText(transcriptPath string) (string, error) {
+	if transcriptPath == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		return "", err
+	}
+	lines := strings.Split(string(data), "\n")
+	// Walk back to the line after the last genuine user prompt.
+	start := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		var rec map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &rec) != nil {
+			continue
+		}
+		if rec["type"] != "user" {
+			continue
+		}
+		msg, _ := rec["message"].(map[string]any)
+		if isRealUserPrompt(msg) {
+			start = i + 1
+			break
+		}
+	}
+	var parts []string
+	for i := start; i < len(lines); i++ {
+		var rec map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &rec) != nil {
+			continue
+		}
+		msg, ok := rec["message"].(map[string]any)
+		if !ok || (rec["type"] != "assistant" && msg["role"] != "assistant") {
+			continue
+		}
+		if t := textBlocks(msg); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "\n\n"), nil
+}
+
+// isRealUserPrompt is true for a user line the human actually typed (has a text
+// block or a plain-string content), false for tool_result-only carrier lines.
+func isRealUserPrompt(msg map[string]any) bool {
+	if msg == nil {
+		return false
+	}
+	switch c := msg["content"].(type) {
+	case string:
+		return strings.TrimSpace(c) != ""
+	case []any:
+		for _, item := range c {
+			if b, ok := item.(map[string]any); ok && b["type"] == "text" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// textBlocks concatenates the "text" blocks of one assistant message.
+func textBlocks(msg map[string]any) string {
+	content, ok := msg["content"].([]any)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, item := range content {
+		block, ok := item.(map[string]any)
+		if !ok || block["type"] != "text" {
+			continue
+		}
+		if t, ok := block["text"].(string); ok {
+			b.WriteString(t)
+		}
+	}
+	return b.String()
 }
 
 // askUserQuestion pulls the first question and its option labels out of an
