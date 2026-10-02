@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/liliang-cn/agentcli/cliagent"
+	"github.com/liliang-cn/agentexec"
 	"github.com/liliang-cn/anywhered/internal/events"
 )
 
@@ -15,26 +15,26 @@ import (
 type fakeProvider struct{ script string }
 
 func (fakeProvider) Name() string { return "fake" }
-func (fakeProvider) Capabilities() cliagent.Capabilities {
-	return cliagent.Capabilities{SupportsPTY: true}
+func (fakeProvider) Capabilities() agentexec.Capabilities {
+	return agentexec.Capabilities{SupportsPTY: true}
 }
-func (p fakeProvider) NewSession() cliagent.Session { return &fakeSession{script: p.script} }
+func (p fakeProvider) NewSession() agentexec.Session { return &fakeSession{script: p.script} }
 
 type fakeSession struct{ script string }
 
-func (s *fakeSession) BuildCommand(ctx context.Context, req cliagent.Request) (cliagent.CommandSpec, error) {
-	return cliagent.CommandSpec{Argv: []string{"/bin/sh", "-c", s.script}}, nil
+func (s *fakeSession) BuildCommand(ctx context.Context, req agentexec.Request) (agentexec.CommandSpec, error) {
+	return agentexec.CommandSpec{Argv: []string{"/bin/sh", "-c", s.script}}, nil
 }
-func (s *fakeSession) ParseChunk(chunk []byte) ([]cliagent.Event, error) {
-	return []cliagent.Event{{Type: events.TypeAgentMessage, Payload: map[string]any{"text": string(chunk)}}}, nil
+func (s *fakeSession) ParseChunk(chunk []byte) ([]agentexec.Event, error) {
+	return []agentexec.Event{{Type: events.TypeAgentMessage, Payload: map[string]any{"text": string(chunk)}}}, nil
 }
-func (s *fakeSession) Finalize(ctx context.Context, full []byte, exit int) (cliagent.Result, []cliagent.Event, error) {
-	return cliagent.Result{ExitCode: exit, Summary: "done"}, nil, nil
+func (s *fakeSession) Finalize(ctx context.Context, full []byte, exit int) (agentexec.Result, []agentexec.Event, error) {
+	return agentexec.Result{ExitCode: exit, Summary: "done"}, nil, nil
 }
 func (s *fakeSession) SessionID() string { return "" }
 
 func newTestManager(script string) *Manager {
-	reg := cliagent.NewRegistry()
+	reg := agentexec.NewRegistry()
 	reg.Register(fakeProvider{script: script})
 	return NewManager(reg, events.NewBus(), nil, nil)
 }

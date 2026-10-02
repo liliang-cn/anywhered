@@ -10,7 +10,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net/http"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,24 +23,35 @@ import (
 	"github.com/liliang-cn/anywhered/internal/checkpoints"
 	"github.com/liliang-cn/anywhered/internal/files"
 	"github.com/liliang-cn/anywhered/internal/inbox"
+	"github.com/liliang-cn/anywhered/internal/iterm"
 	"github.com/liliang-cn/anywhered/internal/orchestrator"
 	"github.com/liliang-cn/anywhered/internal/push"
+	"github.com/liliang-cn/anywhered/internal/reach"
+	"github.com/liliang-cn/anywhered/internal/replies"
 	"github.com/liliang-cn/anywhered/internal/termsession"
 	"github.com/liliang-cn/anywhered/internal/tmux"
 	"github.com/liliang-cn/anywhered/internal/usage"
 )
 
 type Server struct {
-	mgr    *orchestrator.Manager
-	cps    *checkpoints.Registry
-	term   *termsession.Manager
-	pusher *push.Sender // optional; device-token registration
-	inbox  *inbox.Inbox // unified cross-agent event feed
-	token  string       // pairing secret; required as ?token= on every endpoint
+	mgr     *orchestrator.Manager
+	cps     *checkpoints.Registry
+	term    *termsession.Manager
+	pusher  *push.Sender   // optional; device-token registration
+	inbox   *inbox.Inbox   // unified cross-agent event feed
+	replies *replies.Queue // answers waiting to be injected via the Stop hook
+	token   string         // pairing secret; required as ?token= on every endpoint
+	// The MCP-over-HTTP transport, built on first use (see mcphttp.go).
+	mcpOnce sync.Once
+	mcp     http.Handler
+	port    string // the port actually listened on, for the loopback self-call
 }
 
-func New(mgr *orchestrator.Manager, cps *checkpoints.Registry, term *termsession.Manager, pusher *push.Sender, ib *inbox.Inbox, token string) *Server {
-	return &Server{mgr: mgr, cps: cps, term: term, pusher: pusher, inbox: ib, token: token}
+func New(mgr *orchestrator.Manager, cps *checkpoints.Registry, term *termsession.Manager, pusher *push.Sender, ib *inbox.Inbox, rq *replies.Queue, token string) *Server {
+	if rq == nil {
+		rq = replies.New()
+	}
+	return &Server{mgr: mgr, cps: cps, term: term, pusher: pusher, inbox: ib, replies: rq, token: token}
 }
 
 // authed reports whether the request carries the correct pairing token. On
@@ -55,7 +70,182 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/terminal", s.handleTerminal) // agent-run output (read-only)
 	mux.HandleFunc("/termdata", s.handleTermData) // terminal session (bidirectional)
 	mux.HandleFunc("/hook", s.handleHook)         // agent hook ingest -> inbox
+	// Session query/command API. `anywhered mcp` is spawned as its own process
+	// by a chat assistant, so it reaches the daemon's live state through here
+	// rather than sharing memory.
+	mux.HandleFunc("/api/sessions", s.handleSessions)
+	mux.HandleFunc("/api/reply", s.handleReply)
+	mux.HandleFunc("/api/launch", s.handleLaunch)
+	mux.HandleFunc("/api/notify", s.handleNotify)
+	// The same tools `anywhered mcp` serves over stdio, for a chat assistant
+	// that runs on another machine.
+	mux.HandleFunc(mcpPath, s.handleMCP)
 	return mux
+}
+
+// sessionDTO is one agent session as reported to API clients.
+type sessionDTO struct {
+	ID      string    `json:"id"`
+	Project string    `json:"project"`
+	State   string    `json:"state"`
+	Summary string    `json:"summary,omitempty"`
+	Text    string    `json:"text,omitempty"`
+	When    time.Time `json:"last_activity"`
+	Waiting bool      `json:"waiting"`
+}
+
+// handleSessions lists recent agent sessions, or one session's events when
+// ?session= is given.
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if id := r.URL.Query().Get("session"); id != "" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"events": s.inbox.EventsForSession(id)})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"sessions": s.sessionList()})
+}
+
+// sessionList collapses the inbox into one entry per session, newest first.
+func (s *Server) sessionList() []sessionDTO {
+	events := s.inbox.Recent(recentWindow)
+	byID := map[string]*sessionDTO{}
+	for _, ev := range events {
+		if ev.SessionID == "" {
+			continue
+		}
+		cur, ok := byID[ev.SessionID]
+		if !ok {
+			cur = &sessionDTO{ID: ev.SessionID}
+			byID[ev.SessionID] = cur
+		}
+		if ev.OccurredAt.After(cur.When) {
+			cur.When = ev.OccurredAt
+			cur.State = sessionState(ev.Type)
+			cur.Summary = ev.Summary
+			cur.Text = ev.Text
+			if p := projectOf(ev.Cwd); p != "" {
+				cur.Project = p
+			}
+		}
+	}
+	out := make([]sessionDTO, 0, len(byID))
+	live := reach.AgentTTYs()
+	for _, v := range byID {
+		v.Waiting = s.replies.Waiting(v.ID)
+		// An agent whose tab is closed still has a last event and would otherwise
+		// read as merely "finished" — the state that invites someone to send it
+		// more work.
+		if reach.For(events, live, v.ID).Gone {
+			v.State, v.Waiting = "gone", false
+		}
+		out = append(out, *v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].When.After(out[j].When) })
+	return out
+}
+
+// handleReply queues an instruction for a terminal-run agent; its Stop hook
+// picks it up when the current turn ends.
+func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(w, r) {
+		return
+	}
+	var body struct {
+		Session string `json:"session"`
+		Text    string `json:"text"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil || body.Session == "" || body.Text == "" {
+		http.Error(w, "session and text are required", http.StatusBadRequest)
+		return
+	}
+	out := s.deliver(r.Context(), body.Session, body.Text)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok": out.Delivered, "delivered": out.Delivered,
+		"immediate": out.Immediate, "via": out.Via, "reason": out.Reason,
+	})
+}
+
+// delivery is what became of an instruction meant for a terminal-run agent.
+type delivery struct {
+	Delivered bool   // it reached the agent, or is queued somewhere that will
+	Immediate bool   // the agent has it now, rather than at its next turn end
+	Via       string // tmux | terminal | queued | none
+	Reason    string // why nothing was delivered, in words for the person who asked
+}
+
+// deliver sends an instruction to a terminal-run agent by whichever route can
+// actually reach it.
+//
+// Every caller goes through here — the chat assistant over /api/reply and the
+// app over local_send — because the routes are not interchangeable and the
+// difference matters to whoever is waiting for an answer. Ordered by how well
+// each one works:
+//
+//  1. tmux — type into the pane.
+//  2. terminal — type into the iTerm2 tab. Reaches the agent whatever it is
+//     doing: idle, mid-prompt, or stuck at a permission dialog.
+//  3. queued — park it for the Stop hook, which applies it when the current
+//     turn ends. Only useful for an agent that is going to end a turn.
+//  4. none — refused. An agent whose tab is closed will never drain a queue,
+//     and telling someone their instruction is "queued" reads as "it started".
+func (s *Server) deliver(ctx context.Context, sessionID, text string) delivery {
+	if pane := s.inbox.PaneForSession(sessionID); pane != "" {
+		_ = tmux.SendText(pane, text)
+		_ = tmux.SendKey(pane, "Enter")
+		return delivery{Delivered: true, Immediate: true, Via: "tmux"}
+	}
+	at := reach.For(s.inbox.Recent(recentWindow), reach.AgentTTYs(), sessionID)
+	switch {
+	case at.Gone:
+		return delivery{Via: "none", Reason: at.Reason}
+	case at.TTY != "" && s.typeIntoTerminal(ctx, at.TTY, text):
+		return delivery{Delivered: true, Immediate: true, Via: "terminal"}
+	}
+	s.replies.Push(sessionID, text)
+	return delivery{Delivered: true, Immediate: s.replies.Waiting(sessionID), Via: "queued"}
+}
+
+// recentWindow is how far back delivery looks for terminal ownership. It has to
+// cover every session still worth addressing, not just the busy ones: a session
+// whose last report has aged out looks like it never reported a terminal, and
+// then an instruction for it is queued instead of refused.
+const recentWindow = 2000
+
+// typeIntoTerminal types text into a terminal tab, reporting whether it landed.
+// Only iTerm2 is supported: it is scriptable per tab and can be addressed by
+// tty, which Terminal.app cannot.
+func (s *Server) typeIntoTerminal(ctx context.Context, tty, text string) bool {
+	if tty == "" {
+		return false
+	}
+	if err := iterm.SendText(ctx, tty, text); err != nil {
+		log.Printf("anywhered: could not type into %s: %v", tty, err)
+		return false
+	}
+	return true
+}
+
+func sessionState(eventType string) string {
+	switch eventType {
+	case "Stop", "SubagentStop":
+		return "finished"
+	case "Notification", "human_input_required":
+		return "waiting_for_you"
+	default:
+		return "working"
+	}
+}
+
+func projectOf(cwd string) string {
+	cwd = strings.TrimRight(cwd, "/")
+	if i := strings.LastIndex(cwd, "/"); i >= 0 {
+		return cwd[i+1:]
+	}
+	return cwd
 }
 
 // handleHook ingests a Claude Code-style hook event (POSTed by `anywhered
@@ -93,7 +283,38 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	if added.Type == "Notification" && added.TmuxPane != "" {
 		go s.emitMenuChoice(added)
 	}
+
+	// The agent is blocked in its Stop hook while this request is open, which is
+	// the one moment a terminal session can be answered without tmux. If the
+	// hook asked us to wait, hold the response until a reply shows up (from the
+	// app or a chat channel) and hand it back for injection.
+	if added.SessionID != "" && (added.Type == "Stop" || added.Type == "SubagentStop") {
+		// Take anything already parked (sent while the agent was busy), then
+		// optionally hold the turn open for a fresh answer.
+		reply := s.replies.TryTake(added.SessionID)
+		if reply == "" {
+			reply = s.replies.Wait(r.Context(), added.SessionID, waitParam(r))
+		}
+		if reply != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"reply": reply})
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// waitParam reads ?wait=<seconds>, capped so a stuck hook can't hang an agent
+// indefinitely.
+func waitParam(r *http.Request) time.Duration {
+	secs, err := strconv.Atoi(r.URL.Query().Get("wait"))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	if secs > 86400 {
+		secs = 86400 // a day; the hook asked to listen "forever"
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // emitMenuChoice captures the agent's tmux pane, parses a numbered selection
@@ -233,15 +454,18 @@ func (s *Server) dispatch(ctx context.Context, cn *conn, msg clientMsg) {
 	case "usage":
 		_ = cn.writeJSON(ctx, serverMsg{Type: "usage", Usage: usage.Get()})
 
-	case "local_send": // type text + Enter into a hook-reported tmux session
-		pane := s.inbox.PaneForSession(msg.SessionID)
-		if pane == "" {
-			_ = cn.writeJSON(ctx, serverMsg{Type: "error", Error: "session not controllable (run it inside tmux)"})
+	case "local_send": // answer a hook-reported session
+		// Same delivery as the chat side: type into the tab when it can be
+		// reached, and say so plainly when it cannot. This used to park the text
+		// for the Stop hook whatever the state of the agent, so an instruction
+		// for a closed tab was queued for a process that will never end another
+		// turn — and the app was told "local_sent" regardless.
+		out := s.deliver(ctx, msg.SessionID, msg.Prompt)
+		if !out.Delivered {
+			_ = cn.writeJSON(ctx, serverMsg{Type: "error", Error: out.Reason})
 			return
 		}
-		_ = tmux.SendText(pane, msg.Prompt)
-		_ = tmux.SendKey(pane, "Enter")
-		_ = cn.writeJSON(ctx, serverMsg{Type: "local_sent", ID: msg.SessionID})
+		_ = cn.writeJSON(ctx, serverMsg{Type: "local_sent", ID: msg.SessionID, Via: out.Via})
 
 	case "local_key": // send a named key/chord to a hook-reported tmux session
 		pane := s.inbox.PaneForSession(msg.SessionID)
@@ -260,6 +484,11 @@ func (s *Server) dispatch(ctx context.Context, cn *conn, msg clientMsg) {
 		}
 		_ = tmux.Choose(pane, msg.OptionIndex)
 		_ = cn.writeJSON(ctx, serverMsg{Type: "local_sent", ID: msg.SessionID})
+
+	case "session_transcript": // full conversation from the Claude Code transcript
+		path := s.inbox.TranscriptForSession(msg.SessionID)
+		_ = cn.writeJSON(ctx, serverMsg{Type: "session_transcript", ID: msg.SessionID,
+			InboxItems: inbox.TranscriptEvents(path, 1200)})
 
 	case "watch_session": // poll the tmux pane's live status line while viewing
 		s.watchSession(ctx, cn, msg.SessionID)

@@ -27,6 +27,8 @@ type Event struct {
 	Text        string    `json:"text,omitempty"`         // full assistant reply (Stop, from transcript)
 	TmuxPane    string    `json:"tmux_pane,omitempty"`    // set when the agent runs inside tmux
 	TmuxSession string    `json:"tmux_session,omitempty"` // session name owning TmuxPane (resolved on ingest)
+	Tty         string    `json:"tty,omitempty"`          // controlling terminal (e.g. /dev/ttys003); lets a terminal tab be typed into
+	Transcript  string    `json:"-"`                      // Claude Code transcript path (server-side only)
 	Options     []string  `json:"options,omitempty"`      // choices, when Type == "human_input_required"
 	OccurredAt  time.Time `json:"occurred_at"`
 }
@@ -81,6 +83,39 @@ func (b *Inbox) trim() {
 	if len(b.events) > capacity {
 		b.events = b.events[len(b.events)-capacity:]
 	}
+}
+
+// TranscriptForSession returns the Claude Code transcript path for a session.
+// Fast path: the exact path a hook reported this run. Robust fallback: the
+// transcript is always <session-id>.jsonl somewhere under ~/.claude/projects/,
+// so glob by the (unique) session id — the cwd→dir encoding isn't 1:1, so
+// deriving the dir from cwd is unreliable.
+func (b *Inbox) TranscriptForSession(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	b.mu.Lock()
+	var hooked string
+	for i := len(b.events) - 1; i >= 0; i-- {
+		if b.events[i].SessionID == sessionID && b.events[i].Transcript != "" {
+			hooked = b.events[i].Transcript
+			break
+		}
+	}
+	b.mu.Unlock()
+	if hooked != "" {
+		if _, err := os.Stat(hooked); err == nil {
+			return hooked
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	if m, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl")); len(m) > 0 {
+		return m[0]
+	}
+	return ""
 }
 
 // EventsForSession returns every buffered event for one session (oldest→newest).

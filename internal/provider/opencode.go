@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/liliang-cn/agentcli/cliagent"
+	"github.com/liliang-cn/agentexec"
 	"github.com/liliang-cn/anywhered/internal/config"
 )
 
@@ -17,7 +17,7 @@ type opencodeFactory struct {
 	envCfg map[string]string
 }
 
-func NewOpenCode(c config.ProviderConfig) cliagent.Provider {
+func NewOpenCode(c config.ProviderConfig) agentexec.Provider {
 	bin := c.Binary
 	if bin == "" {
 		bin = "opencode"
@@ -27,34 +27,34 @@ func NewOpenCode(c config.ProviderConfig) cliagent.Provider {
 
 func (opencodeFactory) Name() string { return "opencode-beta" }
 
-func (opencodeFactory) Capabilities() cliagent.Capabilities {
-	return cliagent.Capabilities{SupportsPTY: true, RequiresWorkspace: true}
+func (opencodeFactory) Capabilities() agentexec.Capabilities {
+	return agentexec.Capabilities{SupportsPTY: true, RequiresWorkspace: true}
 }
 
-func (f opencodeFactory) NewSession() cliagent.Session {
-	return &opencodeSession{binary: f.binary, envCfg: f.envCfg, lb: &cliagent.LineBuffer{}}
+func (f opencodeFactory) NewSession() agentexec.Session {
+	return &opencodeSession{binary: f.binary, envCfg: f.envCfg, lb: &agentexec.LineBuffer{}}
 }
 
 type opencodeSession struct {
 	binary string
 	envCfg map[string]string
-	lb     *cliagent.LineBuffer
+	lb     *agentexec.LineBuffer
 }
 
-func (s *opencodeSession) BuildCommand(ctx context.Context, req cliagent.Request) (cliagent.CommandSpec, error) {
+func (s *opencodeSession) BuildCommand(ctx context.Context, req agentexec.Request) (agentexec.CommandSpec, error) {
 	if !slices.Contains(opencodeModes, req.Mode) {
-		return cliagent.CommandSpec{}, fmt.Errorf("%w: %s", cliagent.ErrUnsupportedMode, req.Mode)
+		return agentexec.CommandSpec{}, fmt.Errorf("%w: %s", agentexec.ErrUnsupportedMode, req.Mode)
 	}
 	argv := []string{s.binary, "run", req.Prompt}
-	return cliagent.CommandSpec{Argv: argv, Env: mergeEnv(s.envCfg, req.Env), WorkDir: req.WorkspacePath}, nil
+	return agentexec.CommandSpec{Argv: argv, Env: mergeEnv(s.envCfg, req.Env), WorkDir: req.WorkspacePath}, nil
 }
 
-func (s *opencodeSession) ParseChunk(chunk []byte) ([]cliagent.Event, error) {
+func (s *opencodeSession) ParseChunk(chunk []byte) ([]agentexec.Event, error) {
 	return linesToTerminalOutput(s.lb.Feed(chunk)), nil
 }
 
-func (s *opencodeSession) Finalize(ctx context.Context, full []byte, exitCode int) (cliagent.Result, []cliagent.Event, error) {
-	return cliagent.Result{ExitCode: exitCode}, linesToTerminalOutput(s.lb.Flush()), nil
+func (s *opencodeSession) Finalize(ctx context.Context, full []byte, exitCode int) (agentexec.Result, []agentexec.Event, error) {
+	return agentexec.Result{ExitCode: exitCode}, linesToTerminalOutput(s.lb.Flush()), nil
 }
 
 func (*opencodeSession) SessionID() string { return "" }

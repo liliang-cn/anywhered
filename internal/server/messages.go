@@ -30,7 +30,7 @@ type clientMsg struct {
 	Rows     int    `json:"rows,omitempty"`
 	Cols     int    `json:"cols,omitempty"`
 	TmuxName string `json:"tmux_name,omitempty"` // term_create / tmux window ops: session name
-	Window   int    `json:"window,omitempty"`   // tmux_select_window / tmux_kill_window: window index
+	Window   int    `json:"window,omitempty"`    // tmux_select_window / tmux_kill_window: window index
 	// file browse/transfer
 	Path       string `json:"path,omitempty"`
 	Content    string `json:"content,omitempty"`     // file_write: utf-8 text
@@ -45,17 +45,22 @@ type clientMsg struct {
 
 // serverMsg is a control-channel reply/push to the client.
 type serverMsg struct {
-	Type       string                 `json:"type"`
-	ID         string                 `json:"id,omitempty"`
-	Items      []orchestrator.RunInfo `json:"items,omitempty"`
-	TermItems  []termsession.Info     `json:"term_items,omitempty"`
-	TmuxItems  []tmux.Session         `json:"tmux_items,omitempty"`
-	TmuxWindows []tmux.Window         `json:"tmux_windows,omitempty"` // windows of a session (tabs)
-	Session    string                 `json:"session,omitempty"`      // session the windows belong to
-	Event      *events.Event          `json:"event,omitempty"`
-	InboxItems []inbox.Event          `json:"inbox_items,omitempty"`
-	InboxEvent *inbox.Event           `json:"inbox_event,omitempty"`
-	Error      string                 `json:"error,omitempty"`
+	Type        string                 `json:"type"`
+	ID          string                 `json:"id,omitempty"`
+	Items       []orchestrator.RunInfo `json:"items,omitempty"`
+	TermItems   []termsession.Info     `json:"term_items,omitempty"`
+	TmuxItems   []tmux.Session         `json:"tmux_items,omitempty"`
+	TmuxWindows []tmux.Window          `json:"tmux_windows,omitempty"` // windows of a session (tabs)
+	Session     string                 `json:"session,omitempty"`      // session the windows belong to
+	// Via says how a local_send actually reached the agent: typed into its tmux
+	// pane or terminal tab (it has the instruction now), or queued for its Stop
+	// hook (it sees it when the current turn ends). The difference is what the
+	// person waiting is really asking about.
+	Via        string        `json:"via,omitempty"`
+	Event      *events.Event `json:"event,omitempty"`
+	InboxItems []inbox.Event `json:"inbox_items,omitempty"`
+	InboxEvent *inbox.Event  `json:"inbox_event,omitempty"`
+	Error      string        `json:"error,omitempty"`
 	// file browse/transfer
 	Path       string        `json:"path,omitempty"`        // resolved absolute path
 	Files      []files.Entry `json:"files,omitempty"`       // file_list result

@@ -5,26 +5,26 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/liliang-cn/agentcli/cliagent"
+	"github.com/liliang-cn/agentexec"
 )
 
 type echoFactory struct{}
 
-func NewEcho() cliagent.Provider { return echoFactory{} }
+func NewEcho() agentexec.Provider { return echoFactory{} }
 
 func (echoFactory) Name() string { return "echo" }
 
-func (echoFactory) Capabilities() cliagent.Capabilities {
-	return cliagent.Capabilities{SupportsPTY: true}
+func (echoFactory) Capabilities() agentexec.Capabilities {
+	return agentexec.Capabilities{SupportsPTY: true}
 }
 
-func (echoFactory) NewSession() cliagent.Session { return &echoSession{lb: &cliagent.LineBuffer{}} }
+func (echoFactory) NewSession() agentexec.Session { return &echoSession{lb: &agentexec.LineBuffer{}} }
 
 type echoSession struct {
-	lb *cliagent.LineBuffer
+	lb *agentexec.LineBuffer
 }
 
-func (*echoSession) BuildCommand(ctx context.Context, req cliagent.Request) (cliagent.CommandSpec, error) {
+func (*echoSession) BuildCommand(ctx context.Context, req agentexec.Request) (agentexec.CommandSpec, error) {
 	script := fmt.Sprintf(
 		"echo 'agent: running echo provider for run %s'; "+
 			"echo 'agent: prompt was:'; "+
@@ -39,30 +39,30 @@ func (*echoSession) BuildCommand(ctx context.Context, req cliagent.Request) (cli
 		shellQuote(req.RunID),
 		shellQuote(req.Prompt),
 	)
-	return cliagent.CommandSpec{
+	return agentexec.CommandSpec{
 		Argv:    []string{"/bin/sh", "-c", script},
 		WorkDir: req.WorkspacePath,
 	}, nil
 }
 
-func (s *echoSession) ParseChunk(chunk []byte) ([]cliagent.Event, error) {
+func (s *echoSession) ParseChunk(chunk []byte) ([]agentexec.Event, error) {
 	return linesToTerminalOutput(s.lb.Feed(chunk)), nil
 }
 
-func (s *echoSession) Finalize(ctx context.Context, full []byte, exitCode int) (cliagent.Result, []cliagent.Event, error) {
-	return cliagent.Result{ExitCode: exitCode, Summary: "echo completed"}, linesToTerminalOutput(s.lb.Flush()), nil
+func (s *echoSession) Finalize(ctx context.Context, full []byte, exitCode int) (agentexec.Result, []agentexec.Event, error) {
+	return agentexec.Result{ExitCode: exitCode, Summary: "echo completed"}, linesToTerminalOutput(s.lb.Flush()), nil
 }
 
 func (*echoSession) SessionID() string { return "" }
 
-func linesToTerminalOutput(lines []string) []cliagent.Event {
+func linesToTerminalOutput(lines []string) []agentexec.Event {
 	if len(lines) == 0 {
 		return nil
 	}
-	out := make([]cliagent.Event, 0, len(lines))
+	out := make([]agentexec.Event, 0, len(lines))
 	for _, line := range lines {
-		out = append(out, cliagent.Event{
-			Type:    cliagent.EventTerminalOutput,
+		out = append(out, agentexec.Event{
+			Type:    agentexec.EventTerminalOutput,
 			Payload: map[string]any{"line": line},
 		})
 	}

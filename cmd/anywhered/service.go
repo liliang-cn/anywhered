@@ -173,31 +173,72 @@ func runService(args []string) {
 	}
 }
 
-// servicePATH builds a PATH for the boot service: launchd/systemd start with a
-// minimal PATH, so agents like `claude`/`codex` wouldn't be found. We prepend
-// the common install dirs plus whatever PATH the installing shell had.
+// servicePATH builds the PATH baked into the service definition. launchd and
+// systemd start with a nearly empty one, so agents like `claude`/`codex` — and
+// the `openclaw` bridge, and `tmux` — would not be found at all.
+//
+// The installing shell's own order comes FIRST and is not rearranged. This is
+// the whole point: if `node` resolves to one version in your terminal, the
+// daemon has to resolve the same one, or you get a failure that cannot be
+// reproduced by hand. An earlier version prepended the common install dirs,
+// which put /usr/local/bin ahead of the shell's own version manager — so the
+// daemon ran an older `node` than the shell that installed it, and openclaw
+// refused to start with a version error nobody could reproduce.
+//
+// Two kinds of entry are dropped, because this string outlives the shell that
+// produced it. One is anything that does not exist. The other is a per-shell
+// shim directory — fnm puts …/fnm_multishells/<pid>_<stamp>/bin on PATH, which
+// vanishes when that shell exits; it cannot be filtered by existence, because
+// while you are installing the service the shell is very much alive. Keeping
+// either made the plist a 4KB snapshot of one terminal session that stopped
+// being true the moment the terminal closed.
 func servicePATH() string {
-	parts := []string{
-		"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+	var parts []string
+	if cur := os.Getenv("PATH"); cur != "" {
+		parts = append(parts, strings.Split(cur, ":")...)
+	}
+	// Appended, not prepended: a floor for whatever the shell was missing.
+	fallback := []string{
+		"/opt/homebrew/bin", "/opt/homebrew/sbin",
+		"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		parts = append([]string{filepath.Join(home, ".local", "bin")}, parts...)
+		fallback = append([]string{filepath.Join(home, ".local", "bin")}, fallback...)
 	}
-	if cur := os.Getenv("PATH"); cur != "" {
-		parts = append(parts, cur)
-	}
-	// De-dup while preserving order.
+	parts = append(parts, fallback...)
+
 	seen := map[string]bool{}
-	var out []string
+	var out, dropped []string
 	for _, p := range parts {
-		for _, x := range strings.Split(p, ":") {
-			if x != "" && !seen[x] {
-				seen[x] = true
-				out = append(out, x)
-			}
+		if p == "" || seen[p] {
+			continue
 		}
+		seen[p] = true
+		switch {
+		case !strings.HasPrefix(p, "/"):
+			continue // relative or ~-prefixed means nothing to launchd
+		case isPerShellDir(p):
+			dropped = append(dropped, p)
+			continue
+		}
+		if info, err := os.Stat(p); err != nil || !info.IsDir() {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(dropped) > 0 {
+		// Worth saying: it changes which `node` (and so which openclaw) the daemon
+		// will run, and that is exactly the kind of difference that is impossible
+		// to reason about after the fact.
+		fmt.Printf("service: leaving per-shell dirs out of the service PATH: %s\n", strings.Join(dropped, " "))
 	}
 	return strings.Join(out, ":")
+}
+
+// isPerShellDir reports whether a PATH entry belongs to the shell that happens
+// to be running, rather than to the machine.
+func isPerShellDir(p string) bool {
+	return strings.Contains(p, "/fnm_multishells/")
 }
 
 func installService() {

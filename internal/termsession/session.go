@@ -46,7 +46,13 @@ func newSession(id, cmdline string, rows, cols int) (*Session, error) {
 	// Advertise a capable terminal so shells/apps render correctly and don't
 	// over-probe capabilities (which otherwise leaks query-response escape
 	// sequences into the display).
-	c.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	// A UTF-8 locale is essential: the daemon's launchd environment usually has
+	// no LANG, so without this tmux/shells treat output as single-byte and mangle
+	// CJK into tofu. en_US.UTF-8 sets UTF-8 encoding everywhere (locale-neutral
+	// enough); LC_ALL forces it past any stray LC_*.
+	c.Env = append(os.Environ(),
+		"TERM=xterm-256color", "COLORTERM=truecolor",
+		"LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8")
 	// Start at the client's geometry so a program like tmux paints its first
 	// frame at the right width — otherwise it draws at a default size then
 	// reflows on the first resize, leaving ghosted lines on a small screen.

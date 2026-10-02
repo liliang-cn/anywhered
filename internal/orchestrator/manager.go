@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/liliang-cn/agentcli/cliagent"
-	"github.com/liliang-cn/agentcli/cliagent/pty"
+	"github.com/liliang-cn/agentexec"
+	"github.com/liliang-cn/agentexec/pty"
 	"github.com/liliang-cn/anywhered/internal/checkpoints"
 	"github.com/liliang-cn/anywhered/internal/events"
 	"github.com/liliang-cn/anywhered/internal/store"
@@ -63,7 +63,7 @@ type RunInfo struct {
 
 // Manager owns all runs.
 type Manager struct {
-	reg      *cliagent.Registry
+	reg      *agentexec.Registry
 	bus      *events.Bus
 	cps      *checkpoints.Registry // optional; enables the HITL human.await tool
 	store    *store.Store          // optional; enables persistence across restarts
@@ -79,7 +79,7 @@ func (m *Manager) SetNotifier(n Notifier) { m.notifier = n }
 
 // NewManager wires the run orchestrator. cps and st may be nil to disable HITL
 // and persistence respectively.
-func NewManager(reg *cliagent.Registry, bus *events.Bus, cps *checkpoints.Registry, st *store.Store) *Manager {
+func NewManager(reg *agentexec.Registry, bus *events.Bus, cps *checkpoints.Registry, st *store.Store) *Manager {
 	return &Manager{reg: reg, bus: bus, cps: cps, store: st, runs: make(map[string]*Run)}
 }
 
@@ -262,7 +262,7 @@ func parseRunNum(id string) int {
 	return n
 }
 
-func (m *Manager) drive(ctx context.Context, run *Run, prov cliagent.Provider, prompt string) {
+func (m *Manager) drive(ctx context.Context, run *Run, prov agentexec.Provider, prompt string) {
 	defer run.closeTerminal()
 
 	// Echo the user's message first so every turn (initial create/resume AND
@@ -289,7 +289,7 @@ func (m *Manager) drive(ctx context.Context, run *Run, prov cliagent.Provider, p
 			ts.Start()
 			defer ts.Stop(context.Background())
 			reqEnv["AAS_TOOL_SOCKET"] = sock
-			// agentcli no longer sniffs AAS_TOOL_SOCKET; inject the per-run
+			// agentexec no longer sniffs AAS_TOOL_SOCKET; inject the per-run
 			// human.await MCP bridge explicitly (it connects via --socket).
 			if exe, eerr := os.Executable(); eerr == nil {
 				extraMCP["aas"] = map[string]any{
@@ -301,7 +301,7 @@ func (m *Manager) drive(ctx context.Context, run *Run, prov cliagent.Provider, p
 	}
 
 	sess := prov.NewSession()
-	spec, err := sess.BuildCommand(ctx, cliagent.Request{
+	spec, err := sess.BuildCommand(ctx, agentexec.Request{
 		RunID:           run.ID,
 		Mode:            "headless-code", // providers that validate mode (claude-code) need it
 		Prompt:          prompt,
@@ -309,7 +309,7 @@ func (m *Manager) drive(ctx context.Context, run *Run, prov cliagent.Provider, p
 		Env:             reqEnv,
 		ResumeSessionID: run.resumeSessionID,
 		Continue:        run.continueLast,
-		PermissionMode:  cliagent.PermissionBypass,
+		PermissionMode:  agentexec.PermissionBypass,
 		Sandbox:         false,
 		ExtraMCPServers: extraMCP,
 	})

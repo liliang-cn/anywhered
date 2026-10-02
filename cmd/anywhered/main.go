@@ -21,9 +21,12 @@ import (
 	"github.com/liliang-cn/anywhered/internal/events"
 	"github.com/liliang-cn/anywhered/internal/inbox"
 	"github.com/liliang-cn/anywhered/internal/mcpbridge"
+	"github.com/liliang-cn/anywhered/internal/mcpserver"
+	"github.com/liliang-cn/anywhered/internal/openclaw"
 	"github.com/liliang-cn/anywhered/internal/orchestrator"
 	"github.com/liliang-cn/anywhered/internal/provider"
 	"github.com/liliang-cn/anywhered/internal/push"
+	"github.com/liliang-cn/anywhered/internal/replies"
 	"github.com/liliang-cn/anywhered/internal/server"
 	"github.com/liliang-cn/anywhered/internal/store"
 	"github.com/liliang-cn/anywhered/internal/termsession"
@@ -55,6 +58,22 @@ func main() {
 		}
 		if err := mcpbridge.Run(context.Background(), *socket); err != nil {
 			log.Fatalf("mcp-bridge: %v", err)
+		}
+		return
+	}
+
+	// Subcommand: `anywhered mcp` — expose the running agents as MCP tools, so a
+	// chat assistant can list them and send them instructions in plain language.
+	// Spawned by the MCP client (e.g. `openclaw mcp add anywhered -- anywhered mcp`),
+	// so it talks to the daemon over its loopback API.
+	if len(os.Args) > 1 && os.Args[1] == "mcp" {
+		base := os.Getenv("ANYWHERE_DAEMON_URL")
+		if base == "" {
+			base = "http://127.0.0.1:47823"
+		}
+		tok, _ := config.Token()
+		if err := mcpserver.New(base, tok).Run(context.Background()); err != nil {
+			log.Fatalf("mcp: %v", err)
 		}
 		return
 	}
@@ -174,7 +193,30 @@ func main() {
 		inbox.EnsureDir(inboxPath)
 	}
 	ib := inbox.New(inboxPath)
-	srv := server.New(mgr, cps, term, pusher, ib, token)
+	// Answers waiting to reach a terminal-run agent, shared by the app and any
+	// chat relay; the Stop hook drains it.
+	replyQueue := replies.New()
+	srv := server.New(mgr, cps, term, pusher, ib, replyQueue, token)
+
+	// Optional OpenClaw relay: mirrors agent events into a chat channel (WeChat,
+	// Telegram, ...) and routes your replies back. Absent config = disabled.
+	if dir, derr := config.DefaultDir(); derr == nil {
+		ocPath := filepath.Join(dir, "openclaw.json")
+		occfg, enabled, oerr := openclaw.LoadConfig(ocPath)
+		switch {
+		case oerr != nil:
+			fmt.Printf("openclaw relay DISABLED: %v\n", oerr)
+		case enabled:
+			go openclaw.NewRelay(occfg, ib).Run(context.Background())
+			fmt.Println("openclaw relay enabled (notifications; replies go through the MCP tools)")
+		default:
+			// Say it. A missing config used to disable every notification in
+			// silence — the daemon looked healthy, the agents kept working, and
+			// nothing ever arrived. Losing the file is exactly how that happens,
+			// and there was no way to tell from the log that it had.
+			fmt.Printf("openclaw relay DISABLED: no %s — chat notifications are off\n", ocPath)
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/", srv.Handler())
@@ -184,6 +226,8 @@ func main() {
 	if portStr == "" {
 		portStr = "47823"
 	}
+	// The MCP-over-HTTP transport calls back into this daemon; tell it where.
+	srv.SetPort(portStr)
 	// Default is plain LAN pairing. Tailscale is purely optional: only hint at
 	// it when a tailnet address is actually present, and only as an opt-in.
 	printPairingQR(config.LANIP(), portStr, token)

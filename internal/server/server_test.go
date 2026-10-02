@@ -10,7 +10,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/liliang-cn/agentcli/cliagent"
+	"github.com/liliang-cn/agentexec"
 	"github.com/liliang-cn/anywhered/internal/checkpoints"
 	"github.com/liliang-cn/anywhered/internal/events"
 	"github.com/liliang-cn/anywhered/internal/inbox"
@@ -25,32 +25,32 @@ import (
 type fastProvider struct{ script string }
 
 func (fastProvider) Name() string { return "fast" }
-func (fastProvider) Capabilities() cliagent.Capabilities {
-	return cliagent.Capabilities{SupportsPTY: true}
+func (fastProvider) Capabilities() agentexec.Capabilities {
+	return agentexec.Capabilities{SupportsPTY: true}
 }
-func (p fastProvider) NewSession() cliagent.Session { return &fastSession{script: p.script} }
+func (p fastProvider) NewSession() agentexec.Session { return &fastSession{script: p.script} }
 
 type fastSession struct{ script string }
 
-func (s *fastSession) BuildCommand(ctx context.Context, req cliagent.Request) (cliagent.CommandSpec, error) {
-	return cliagent.CommandSpec{Argv: []string{"/bin/sh", "-c", s.script}}, nil
+func (s *fastSession) BuildCommand(ctx context.Context, req agentexec.Request) (agentexec.CommandSpec, error) {
+	return agentexec.CommandSpec{Argv: []string{"/bin/sh", "-c", s.script}}, nil
 }
-func (s *fastSession) ParseChunk(chunk []byte) ([]cliagent.Event, error) {
-	return []cliagent.Event{{Type: events.TypeAgentMessage, Payload: map[string]any{"text": string(chunk)}}}, nil
+func (s *fastSession) ParseChunk(chunk []byte) ([]agentexec.Event, error) {
+	return []agentexec.Event{{Type: events.TypeAgentMessage, Payload: map[string]any{"text": string(chunk)}}}, nil
 }
-func (s *fastSession) Finalize(ctx context.Context, full []byte, exit int) (cliagent.Result, []cliagent.Event, error) {
-	return cliagent.Result{ExitCode: exit, Summary: "done"}, nil, nil
+func (s *fastSession) Finalize(ctx context.Context, full []byte, exit int) (agentexec.Result, []agentexec.Event, error) {
+	return agentexec.Result{ExitCode: exit, Summary: "done"}, nil, nil
 }
 func (s *fastSession) SessionID() string { return "" }
 
 func newTestServer(t *testing.T, script string) (*httptest.Server, *checkpoints.Registry) {
 	t.Helper()
-	reg := cliagent.NewRegistry()
+	reg := agentexec.NewRegistry()
 	reg.Register(fastProvider{script: script})
 	cps := checkpoints.New()
 	mgr := orchestrator.NewManager(reg, events.NewBus(), cps, nil)
 	term := termsession.NewManager()
-	ts := httptest.NewServer(New(mgr, cps, term, nil, inbox.New(""), "").Handler())
+	ts := httptest.NewServer(New(mgr, cps, term, nil, inbox.New(""), nil, "").Handler())
 	t.Cleanup(ts.Close)
 	return ts, cps
 }
@@ -260,12 +260,12 @@ func TestFileChannel(t *testing.T) {
 }
 
 func TestRegisterPush(t *testing.T) {
-	reg := cliagent.NewRegistry()
+	reg := agentexec.NewRegistry()
 	reg.Register(fastProvider{script: "true"})
 	cps := checkpoints.New()
 	mgr := orchestrator.NewManager(reg, events.NewBus(), cps, nil)
 	pusher, _ := push.NewFromEnv(t.TempDir())
-	ts := httptest.NewServer(New(mgr, cps, termsession.NewManager(), pusher, inbox.New(""), "").Handler())
+	ts := httptest.NewServer(New(mgr, cps, termsession.NewManager(), pusher, inbox.New(""), nil, "").Handler())
 	t.Cleanup(ts.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -200,5 +200,7 @@ func AttachCmd(name string) (string, error) {
 	// the phone always renders at its own (small) geometry. With `latest`, any
 	// leftover desktop/zombie client at a larger size would resize the window
 	// bigger and garble the phone on scroll. Smallest = phone is always exact.
-	return fmt.Sprintf("tmux set -g window-size smallest 2>/dev/null; exec tmux new-session -A -s %s", name), nil
+	// `-u` forces tmux to treat output as UTF-8 even when the daemon's launchd
+	// environment has no UTF-8 locale — otherwise CJK is mangled into tofu.
+	return fmt.Sprintf("tmux -u set -g window-size smallest 2>/dev/null; exec tmux -u new-session -A -s %s", name), nil
 }

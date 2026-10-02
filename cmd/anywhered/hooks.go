@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/liliang-cn/agentcli/hooks"
+	"github.com/liliang-cn/agentexec/hooks"
 	"github.com/liliang-cn/anywhered/internal/config"
 	"github.com/liliang-cn/anywhered/internal/inbox"
 )
@@ -48,15 +50,20 @@ func runHook(eventName, agent string) {
 	if eventName == "" {
 		eventName = hev.EventName
 	}
+	// The name we were invoked with wins: codex passes it as an argument, and the
+	// library classifies by ev.EventName.
+	hev.EventName = eventName
 
 	ev := inbox.Event{
-		Agent:     agent,
-		Type:      eventName,
-		SessionID: hev.SessionID,
-		Cwd:       hev.Cwd,
-		Tool:      hev.ToolName,
-		Summary:   hookSummary(eventName, hev),
-		TmuxPane:  os.Getenv("TMUX_PANE"),
+		Agent:      agent,
+		Type:       eventName,
+		SessionID:  hev.SessionID,
+		Cwd:        hev.Cwd,
+		Tool:       hev.ToolName,
+		Summary:    hookSummary(eventName, hev),
+		TmuxPane:   os.Getenv("TMUX_PANE"),
+		Tty:        controllingTTY(),
+		Transcript: hev.TranscriptPath, // for on-demand full-transcript fetch
 	}
 	// Hooks carry no assistant text; on turn end, read the transcript so the
 	// app can show what the model actually replied.
@@ -65,7 +72,7 @@ func runHook(eventName, agent string) {
 		if txt == "" {
 			// ALL assistant text since the last real user prompt — not just the
 			// final message — so the app shows everything the model said this turn.
-			txt, _ = assistantTurnText(hev.TranscriptPath)
+			txt, _ = hooks.TurnText(hev.TranscriptPath)
 			if txt == "" {
 				txt, _ = hooks.LastAssistantText(hev.TranscriptPath) // fallback
 			}
@@ -73,6 +80,34 @@ func runHook(eventName, agent string) {
 		if txt != "" {
 			ev.Text = txt
 			ev.Summary = truncate(txt, 100)
+		}
+	}
+	// A slash command becomes its own event type. It has to: several commands
+	// (/compact, /clear) end no turn at all, so Stop never fires for them and a
+	// chat channel would otherwise never learn they ran.
+	if cmd := hooks.SlashCommand(hev); cmd != "" {
+		ev.Type = "SlashCommand"
+		ev.Tool = cmd
+		ev.Summary = cmd
+		if p, _ := hev.Raw["prompt"].(string); strings.TrimSpace(p) != "" {
+			ev.Text = strings.TrimSpace(p) // the command plus whatever followed it
+			ev.Summary = truncate(ev.Text, 100)
+		}
+	} else if eventName == "PreCompact" || eventName == "SessionEnd" {
+		// These are hooked only to catch /compact and /clear. Auto-compaction and
+		// an ordinary quit fire them too, and neither is worth an inbox entry.
+		return
+	} else if eventName == "SessionStart" {
+		// SessionStart also fires after /clear and after compaction, where it is
+		// bookkeeping rather than news; only a real launch or a resume is worth
+		// announcing.
+		source := hooks.SessionStartSource(hev)
+		if source != "startup" && source != "resume" && source != "" {
+			return
+		}
+		ev.Summary = "开工"
+		if source == "resume" {
+			ev.Summary = "接着上次继续"
 		}
 	}
 	// AskUserQuestion is Claude Code's multiple-choice prompt. Surface its
@@ -86,97 +121,98 @@ func runHook(eventName, agent string) {
 		}
 	}
 	body, _ := json.Marshal(ev)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Post(hookURL(), "application/json", bytes.NewReader(body))
-	if err == nil {
-		resp.Body.Close()
+	url, timeout := hookURL(), 3*time.Second
+	// A turn ending is the one moment a plain-terminal agent can be answered:
+	// Claude Code applies whatever a Stop hook hands back. Ask the daemon for a
+	// pending answer, optionally holding the turn open for one to arrive.
+	isTurnEnd := eventName == "Stop" || eventName == "SubagentStop"
+	if isTurnEnd && ev.SessionID != "" {
+		if wait := replyWait(); wait > 0 {
+			url += "&wait=" + strconv.Itoa(wait)
+			timeout = time.Duration(wait)*time.Second + 10*time.Second
+		}
 	}
-	// Always succeed so we never block the agent.
-}
 
-// assistantTurnText reads a Claude Code JSONL transcript and returns ALL of the
-// assistant's text for the latest turn — every text block across every assistant
-// message since the last real user prompt (tool_result-only user lines don't
-// count), joined in order. This is what makes the app show the model's full
-// running commentary, not just its final sentence.
-func assistantTurnText(transcriptPath string) (string, error) {
-	if transcriptPath == "" {
-		return "", nil
-	}
-	data, err := os.ReadFile(transcriptPath)
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return // Always succeed so we never block the agent.
 	}
-	lines := strings.Split(string(data), "\n")
-	// Walk back to the line after the last genuine user prompt.
-	start := 0
-	for i := len(lines) - 1; i >= 0; i-- {
-		var rec map[string]any
-		if json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &rec) != nil {
-			continue
-		}
-		if rec["type"] != "user" {
-			continue
-		}
-		msg, _ := rec["message"].(map[string]any)
-		if isRealUserPrompt(msg) {
-			start = i + 1
-			break
-		}
+	defer resp.Body.Close()
+
+	if !isTurnEnd {
+		return
 	}
-	var parts []string
-	for i := start; i < len(lines); i++ {
-		var rec map[string]any
-		if json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &rec) != nil {
-			continue
-		}
-		msg, ok := rec["message"].(map[string]any)
-		if !ok || (rec["type"] != "assistant" && msg["role"] != "assistant") {
-			continue
-		}
-		if t := textBlocks(msg); t != "" {
-			parts = append(parts, t)
-		}
+	var out struct {
+		Reply string `json:"reply"`
 	}
-	return strings.Join(parts, "\n\n"), nil
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return
+	}
+	if reply := strings.TrimSpace(out.Reply); reply != "" {
+		// Blocking the stop feeds `reason` back to the agent as its next
+		// instruction — remote control without tmux or a managed PTY.
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{
+			"decision": "block",
+			"reason":   reply,
+		})
+	}
 }
 
-// isRealUserPrompt is true for a user line the human actually typed (has a text
-// block or a plain-string content), false for tool_result-only carrier lines.
-func isRealUserPrompt(msg map[string]any) bool {
-	if msg == nil {
-		return false
-	}
-	switch c := msg["content"].(type) {
-	case string:
-		return strings.TrimSpace(c) != ""
-	case []any:
-		for _, item := range c {
-			if b, ok := item.(map[string]any); ok && b["type"] == "text" {
-				return true
-			}
+// replyWait is how many seconds a finished turn should hold open, waiting for
+// an instruction from the app or a chat channel.
+//
+// It is read from ~/.anywhere/reply-wait (seconds), falling back to
+// ANYWHERE_REPLY_WAIT. The file matters: a hook runs as a fresh process, so a
+// file takes effect on agents that are ALREADY running, while an env var would
+// only reach ones started afterwards — and the whole point is to hand control
+// to your phone without going back to the keyboard.
+func replyWait() int {
+	raw := os.Getenv("ANYWHERE_REPLY_WAIT")
+	if dir, err := config.DefaultDir(); err == nil {
+		if b, rerr := os.ReadFile(filepath.Join(dir, "reply-wait")); rerr == nil {
+			raw = string(b)
 		}
 	}
-	return false
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "off", "no":
+		return 0
+	case "forever", "always", "inf", "-1":
+		return waitForever
+	}
+	secs, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || secs == 0 {
+		return 0
+	}
+	if secs < 0 || secs > waitForever {
+		return waitForever
+	}
+	return secs
 }
 
-// textBlocks concatenates the "text" blocks of one assistant message.
-func textBlocks(msg map[string]any) string {
-	content, ok := msg["content"].([]any)
-	if !ok {
+// waitForever keeps a finished turn listening indefinitely — in practice a day,
+// which means "until I say otherwise".
+const waitForever = 86400
+
+// controllingTTY returns the terminal the agent is attached to, e.g.
+// /dev/ttys003, or "" when it has none (an app-launched run, or a pipe).
+//
+// This is the address used to type into the agent's tab later. A hook's own
+// stdin and stdout are pipes, so the tty is taken from the parent — the agent
+// process itself, which owns the terminal.
+func controllingTTY() string {
+	out, err := exec.Command("ps", "-o", "tty=", "-p", strconv.Itoa(os.Getppid())).Output()
+	if err != nil {
 		return ""
 	}
-	var b strings.Builder
-	for _, item := range content {
-		block, ok := item.(map[string]any)
-		if !ok || block["type"] != "text" {
-			continue
-		}
-		if t, ok := block["text"].(string); ok {
-			b.WriteString(t)
-		}
+	name := strings.TrimSpace(string(out))
+	if name == "" || name == "??" || name == "-" {
+		return ""
 	}
-	return b.String()
+	if strings.HasPrefix(name, "/dev/") {
+		return name
+	}
+	return "/dev/" + name
 }
 
 // askUserQuestion pulls the first question and its option labels out of an
@@ -228,6 +264,8 @@ func hookSummary(event string, ev hooks.HookEvent) string {
 		return "✓ " + ev.ToolName
 	case "Stop", "SubagentStop":
 		return "turn complete"
+	case "SlashCommand":
+		return "ran a command"
 	case "UserPromptSubmit":
 		if pr, _ := ev.Raw["prompt"].(string); pr != "" {
 			return "you: " + truncate(pr, 80)
@@ -276,6 +314,12 @@ func installHooks() error {
 	}{
 		{"PreToolUse", true}, {"PostToolUse", true},
 		{"Notification", false}, {"Stop", false}, {"UserPromptSubmit", false},
+		// Hooked purely to catch /compact and /clear, which finish without ever
+		// ending a turn. runHook drops the other triggers of both events.
+		{"PreCompact", false}, {"SessionEnd", false},
+		// SessionStart tells the chat side a new agent appeared, which together
+		// with state=gone is what makes "who is running" answerable remotely.
+		{"SessionStart", false},
 	}
 	for _, e := range events {
 		cmd := fmt.Sprintf("%s hook %s", exe, e.name)
