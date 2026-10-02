@@ -86,6 +86,7 @@ func (s *Server) Handler() http.Handler {
 // sessionDTO is one agent session as reported to API clients.
 type sessionDTO struct {
 	ID      string    `json:"id"`
+	Agent   string    `json:"agent,omitempty"`
 	Project string    `json:"project"`
 	State   string    `json:"state"`
 	Summary string    `json:"summary,omitempty"`
@@ -102,6 +103,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if id := r.URL.Query().Get("session"); id != "" {
+		if s.mgr != nil {
+			if run, ok := s.mgr.Get(id); ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{"events": runEvents(run.EventsSince(0))})
+				return
+			}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"events": s.inbox.EventsForSession(id)})
 		return
 	}
@@ -143,6 +150,7 @@ func (s *Server) sessionList() []sessionDTO {
 		}
 		out = append(out, *v)
 	}
+	out = append(out, s.runSessions()...)
 	sort.Slice(out, func(i, j int) bool { return out[i].When.After(out[j].When) })
 	return out
 }
@@ -193,6 +201,11 @@ type delivery struct {
 //  4. none — refused. An agent whose tab is closed will never drain a queue,
 //     and telling someone their instruction is "queued" reads as "it started".
 func (s *Server) deliver(ctx context.Context, sessionID, text string) delivery {
+	if s.mgr != nil {
+		if run, ok := s.mgr.Get(sessionID); ok {
+			return s.deliverToRun(run, text)
+		}
+	}
 	if pane := s.inbox.PaneForSession(sessionID); pane != "" {
 		_ = tmux.SendText(pane, text)
 		_ = tmux.SendKey(pane, "Enter")

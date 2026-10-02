@@ -263,3 +263,11 @@ func (r *Run) closeTerminal() {
 	}
 	r.termMu.Unlock()
 }
+
+// Info is the run's listing DTO.
+func (r *Run) Info() RunInfo {
+	st := r.Stat()
+	return RunInfo{ID: r.ID, Provider: r.Provider, Prompt: r.Prompt,
+		State: r.State(), Cwd: r.Cwd, UpdatedAt: r.UpdatedAt(),
+		Model: st.Model, MCPs: st.MCPs, Memory: st.Memory, CtxPct: st.CtxPercent}
+}

@@ -78,11 +78,40 @@ type Relay struct {
 	// quiet remembers which terminals could not be read, so the warning is said
 	// once rather than every minute for the lifetime of an unreachable tab.
 	quiet map[string]bool
+	// fed carries events that do not come from the inbox: runs this daemon
+	// started itself, with no terminal and no hook to report them.
+	fed chan inbox.Event
 }
 
 // NewRelay wires a relay. Call Run to start it.
 func NewRelay(cfg *Config, ib *inbox.Inbox) *Relay {
-	return &Relay{cfg: cfg, ib: ib, watch: newWatcher(), quiet: map[string]bool{}}
+	return &Relay{cfg: cfg, ib: ib, watch: newWatcher(), quiet: map[string]bool{},
+		fed: make(chan inbox.Event, fedDepth)}
+}
+
+// fedDepth bounds events waiting for a connected bridge. They are a run's
+// start and end, a few per task, so this covers a long reconnect.
+const fedDepth = 256
+
+// Feed hands the relay an event from outside the inbox.
+//
+// The inbox is filled by agents' own hooks, and only Claude Code and Codex have
+// hooks to fill it with. A run the daemon started headlessly — kimi, opencode,
+// hermes, pi, copilot, goose — reports through the orchestrator instead, and
+// arrives here. Writing those into the inbox would have shown each one twice
+// in the app, once as a run and once as a terminal session it is not.
+//
+// Never blocks: the caller is a run's own goroutine, which must not stall on a
+// chat channel that is down. A full queue drops the event and says so.
+func (r *Relay) Feed(ev inbox.Event) {
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now()
+	}
+	select {
+	case r.fed <- ev:
+	default:
+		log.Printf("openclaw relay: dropped a %s notice for %s, %d already waiting", ev.Type, ev.Agent, fedDepth)
+	}
 }
 
 // Run keeps the relay alive until ctx is cancelled, reconnecting on failure.
@@ -189,6 +218,14 @@ func (r *Relay) session(ctx context.Context) error {
 				out.add(text, time.Now())
 				flush()
 			}
+		case ev := <-r.fed:
+			if muted(time.Now()) {
+				continue
+			}
+			if text := r.announce(ev); text != "" {
+				out.add(text, ev.OccurredAt)
+				flush()
+			}
 		}
 	}
 }
@@ -250,6 +287,11 @@ func (r *Relay) announce(ev inbox.Event) string {
 		if failed(ev.Text) || failed(ev.Summary) {
 			head = "⚠️ 出错"
 		}
+	case "StopFailure":
+		// Said outright rather than left to failed() to spot in the text: the
+		// agent did not get to reply at all, so there may be no text to read —
+		// "LLM not set", a revoked login, a model the CLI is too old for.
+		head = "⚠️ 出错"
 	case "Notification", "human_input_required":
 		head = "🔔 需要你"
 		if failed(ev.Summary) {
@@ -402,13 +444,22 @@ func label(agent, cwd string) string {
 // is known by. The identifiers are wire values chosen for matching, not for
 // reading; a person scanning notifications on a phone should see the product.
 var agentNames = map[string]string{
-	"claude-code": "Claude Code",
-	"claude":      "Claude Code",
-	"codex":       "Codex",
-	"chatgpt":     "ChatGPT",
-	"gemini":      "Gemini",
-	"qwen":        "Qwen",
-	"cursor":      "Cursor",
+	"claude-code":  "Claude Code",
+	"claude":       "Claude Code",
+	"codex":        "Codex",
+	"chatgpt":      "ChatGPT",
+	"gemini":       "Gemini",
+	"qwen":         "Qwen",
+	"cursor":       "Cursor",
+	"cursor-agent": "Cursor",
+	"gemini-cli":   "Gemini",
+	"kimi":         "Kimi",
+	"opencode":     "OpenCode",
+	"hermes":       "Hermes",
+	"pi":           "Pi",
+	"copilot":      "Copilot",
+	"goose":        "Goose",
+	"agy":          "Antigravity",
 }
 
 // agentName renders an agent identifier for a human. An unknown one is shown

@@ -61,3 +61,44 @@ func agentOpts(name string, pc config.ProviderConfig) []agentexec.Option {
 	}
 	return opts
 }
+
+// legacyNames maps a discovered CLI to the name this daemon has always used for
+// it. Runs persisted under ~/.anywhere/runs, the app, and the chat side all say
+// "claude-code" and "gemini-cli"; renaming them to what agentexec calls the
+// binary would orphan every past run's resume.
+var legacyNames = map[string]string{
+	"claude": "claude-code",
+	"gemini": "gemini-cli",
+}
+
+// Discovered registers every agent CLI installed on this machine, plus echo.
+//
+// The list used to be fixed at claude-code, codex and gemini-cli, so an agent
+// the user had installed and configured — kimi, opencode, hermes, pi, copilot,
+// goose — could not be started from the phone or the chat at all, even though
+// agentexec already knew how to drive and parse every one of them. What is on
+// PATH is the honest answer to "what can this machine run"; one that is
+// installed but not signed in fails its run with the CLI's own reason, which
+// is more useful than being absent from the list.
+func Discovered(installed []agentexec.Installed) *agentexec.Registry {
+	reg := agentexec.NewRegistry()
+	reg.Register(NewEcho())
+	for _, inst := range installed {
+		pc := config.ProviderConfig{Enabled: true, Binary: inst.Binary}
+		switch name := legacyNames[inst.Name]; inst.Name {
+		case "claude":
+			reg.Register(agentexec.NewClaude(claudeOpts(pc)...))
+		case "gemini":
+			reg.Register(agentexec.NewGemini(agentOpts(name, pc)...))
+		default:
+			// agentexec knows the dialect; this daemon only adds what it adds to
+			// every non-Claude agent.
+			one := agentexec.RegistryFrom([]agentexec.Installed{inst},
+				agentexec.WithAllowedModes(agentModes))
+			if p, err := one.Get(inst.Name); err == nil {
+				reg.Register(p)
+			}
+		}
+	}
+	return reg
+}

@@ -55,6 +55,9 @@ type launchRequest struct {
 	Task     string `json:"task"`     // optional first instruction
 	Agent    string `json:"agent"`    // optional; defaults to claude
 	Continue bool   `json:"continue"` // resume the last session in that directory
+	// Headless runs the agent without a terminal tab, as a daemon run. Implied
+	// for any agent that has no terminal recipe here.
+	Headless bool `json:"headless"`
 }
 
 // handleLaunch opens a terminal tab and starts an agent in it.
@@ -77,16 +80,24 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if want == "" {
 		want = "claude"
 	}
-	spec, ok := agents[want]
-	if !ok {
-		reply(http.StatusBadRequest, map[string]any{"ok": false,
-			"reason": fmt.Sprintf("unknown agent %q — known: claude, codex, gemini", body.Agent)})
-		return
-	}
 	dir, found := repoPath(s.inbox.Recent(recentWindow), body.Project)
 	if !found {
 		reply(http.StatusBadRequest, map[string]any{"ok": false,
 			"reason": fmt.Sprintf("no directory matches %q — give an absolute path, or a project an agent has run in before", body.Project)})
+		return
+	}
+	spec, ok := agents[want]
+	if !ok || body.Headless {
+		// No terminal recipe for it, or none wanted: the daemon runs it
+		// itself, and its replies come back as notifications rather than
+		// through a tab someone can look at.
+		out, err := s.startHeadless(want, dir, body.Task, body.Continue)
+		if err != nil {
+			reply(http.StatusBadRequest, map[string]any{"ok": false, "reason": err.Error()})
+			return
+		}
+		out["project"] = filepath.Base(strings.TrimRight(dir, "/"))
+		reply(http.StatusOK, out)
 		return
 	}
 

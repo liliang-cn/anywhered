@@ -81,8 +81,9 @@ func (s *Service) Server() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "list_sessions",
-		Description: "List the Claude Code / Codex / Gemini agents running in terminal tabs on the " +
-			"user's machine — project, state (working / waiting_for_you / finished / gone), when each was last active, and what " +
+		Description: "List the coding agents on the user's machine — Claude Code / Codex / Gemini in " +
+			"terminal tabs, and headless runs of any agent — project, agent, state (working / waiting_for_you / " +
+			"finished / failed / gone), when each was last active, and what " +
 			"it last said. Use this whenever the user asks what is running, what the status is, " +
 			"or which one needs attention. state=gone means its terminal was closed and it can " +
 			"no longer be reached; do not offer to send it anything.",
@@ -100,8 +101,9 @@ func (s *Service) Server() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "start_agent",
-		Description: "Open a NEW terminal tab on the user's machine and start Claude Code " +
-			"(or Codex/Gemini) in a project, optionally with a first task. Use this when the user wants work " +
+		Description: "Start a coding agent in a project. Claude Code, Codex and Gemini open in a NEW " +
+			"terminal tab; any other installed agent (kimi, opencode, hermes, pi, copilot, goose) runs " +
+			"headless and posts its reply back here when done. Use this when the user wants work " +
 			"started where nothing is running yet — \"开一个 edumind 把错误类型重构了\". If an agent " +
 			"is already running for that project, prefer send_to_session: starting a second one " +
 			"in the same checkout means two agents editing the same files.",
@@ -139,8 +141,14 @@ func (s *Service) listSessions(_ context.Context, _ *mcp.CallToolRequest, _ list
 	var b strings.Builder
 	b.WriteString("Active agent sessions (newest first):\n")
 	for _, x := range list {
-		fmt.Fprintf(&b, "- project=%s state=%s last_activity=%s session=%s\n",
+		fmt.Fprintf(&b, "- project=%s state=%s last_activity=%s session=%s",
 			x.Project, x.State, x.When.Format(time.RFC3339), x.ID)
+		if x.Agent != "" {
+			// Only headless runs carry it; a terminal session's agent is
+			// whatever is in the tab.
+			fmt.Fprintf(&b, " agent=%s headless", x.Agent)
+		}
+		b.WriteString("\n")
 		if x.Summary != "" {
 			fmt.Fprintf(&b, "  latest: %s\n", truncate(x.Summary, 200))
 		}
@@ -230,7 +238,8 @@ func (s *Service) postNotify(action string, minutes int) (notifyResult, error) {
 type startInput struct {
 	Project  string `json:"project" jsonschema:"Which project to work in: a name the machine has seen an agent run in (e.g. \"edumind\"), or an absolute path."`
 	Task     string `json:"task,omitempty" jsonschema:"What to do first, in the user's own words. Omit to just open the agent and leave it waiting."`
-	Agent    string `json:"agent,omitempty" jsonschema:"Which CLI to start: claude (default), codex, or gemini."`
+	Agent    string `json:"agent,omitempty" jsonschema:"Which CLI to start. claude (default), codex and gemini open in a terminal tab. Any other installed agent — kimi, opencode, hermes, pi, copilot, goose — runs headless: no tab, a task is required, and its reply comes back to this chat when it finishes."`
+	Headless bool   `json:"headless,omitempty" jsonschema:"Run without a terminal tab even for claude or codex: the reply comes back to this chat instead of sitting in a tab. Requires a task."`
 	Continue bool   `json:"continue,omitempty" jsonschema:"Resume the last session in that directory instead of starting cold. Use when the user says continue/接着做, or when restarting an agent that died."`
 }
 
@@ -252,6 +261,14 @@ func (s *Service) startAgent(_ context.Context, _ *mcp.CallToolRequest, in start
 	if !res.OK {
 		return errorText("Could not start it: " + res.Reason), nil, nil
 	}
+	if res.Headless {
+		// No tab to wait for: the daemon owns the run, so its id is known now
+		// and its reply will arrive here on its own.
+		return text(fmt.Sprintf("Started %s headless in %s (%s) as session %s. It has no terminal; "+
+			"its reply will be posted to this chat when it finishes, and it shows in list_sessions now. "+
+			"Follow-ups go through send_to_session once it has finished.%s",
+			res.Agent, res.Project, res.Cwd, res.Session, already)), nil, nil
+	}
 	msg := fmt.Sprintf("Started %s in %s (%s).", res.Agent, res.Project, res.Cwd)
 	if strings.TrimSpace(in.Task) != "" {
 		msg += " The task was handed to it as its first instruction."
@@ -266,17 +283,20 @@ func (s *Service) startAgent(_ context.Context, _ *mcp.CallToolRequest, in start
 
 // launchResult is what the daemon says came of opening a tab.
 type launchResult struct {
-	OK      bool   `json:"ok"`
-	Reason  string `json:"reason"`
-	Cwd     string `json:"cwd"`
-	Project string `json:"project"`
-	Agent   string `json:"agent"`
-	Tty     string `json:"tty"`
+	OK       bool   `json:"ok"`
+	Headless bool   `json:"headless"`
+	Session  string `json:"session"`
+	Reason   string `json:"reason"`
+	Cwd      string `json:"cwd"`
+	Project  string `json:"project"`
+	Agent    string `json:"agent"`
+	Tty      string `json:"tty"`
 }
 
 func (s *Service) postLaunch(in startInput) (launchResult, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"project": in.Project, "task": in.Task, "agent": in.Agent, "continue": in.Continue,
+		"headless": in.Headless,
 	})
 	var out launchResult
 	err := s.do(http.MethodPost, "/api/launch", nil, bytes.NewReader(payload), &out)
@@ -317,6 +337,7 @@ func (s *Service) sessionOutput(_ context.Context, _ *mcp.CallToolRequest, in ou
 // sessionInfo is one agent session, collapsed from its events.
 type sessionInfo struct {
 	ID      string    `json:"id"`
+	Agent   string    `json:"agent"`
 	Project string    `json:"project"`
 	State   string    `json:"state"`
 	Summary string    `json:"summary"`

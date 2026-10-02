@@ -61,13 +61,19 @@ type RunInfo struct {
 	CtxPct    int       `json:"ctx_percent"` // context window usage 0–100
 }
 
+// Lifecycle receives the moments of a run a person is told about — it started,
+// it finished, it failed, it needs an answer — as opposed to the stream of
+// tool calls in between. The chat relay hangs off it.
+type Lifecycle func(run RunInfo, typ string, payload map[string]any)
+
 // Manager owns all runs.
 type Manager struct {
-	reg      *agentexec.Registry
-	bus      *events.Bus
-	cps      *checkpoints.Registry // optional; enables the HITL human.await tool
-	store    *store.Store          // optional; enables persistence across restarts
-	notifier Notifier              // optional; push notifications
+	reg       *agentexec.Registry
+	bus       *events.Bus
+	cps       *checkpoints.Registry // optional; enables the HITL human.await tool
+	store     *store.Store          // optional; enables persistence across restarts
+	notifier  Notifier              // optional; push notifications
+	lifecycle Lifecycle             // optional; chat notifications
 
 	mu      sync.Mutex
 	runs    map[string]*Run
@@ -76,6 +82,22 @@ type Manager struct {
 
 // SetNotifier attaches a push notifier (run-finished / approval alerts).
 func (m *Manager) SetNotifier(n Notifier) { m.notifier = n }
+
+// SetLifecycle attaches a receiver for run lifecycle moments.
+//
+// Separate from the bus on purpose. The bus is per run, so nothing can listen
+// to every run, and it drops on backpressure because a live view can replay
+// from the store — a chat notification has nothing to replay from.
+func (m *Manager) SetLifecycle(l Lifecycle) { m.lifecycle = l }
+
+// isLifecycle reports whether an event type is one a person is told about.
+func isLifecycle(typ string) bool {
+	switch typ {
+	case events.TypeRunStarted, events.TypeRunCompleted, events.TypeRunFailed, events.TypeHumanInputRequired:
+		return true
+	}
+	return false
+}
 
 // NewManager wires the run orchestrator. cps and st may be nil to disable HITL
 // and persistence respectively.
@@ -158,6 +180,9 @@ func (m *Manager) publish(run *Run, typ string, payload map[string]any) {
 		_ = m.store.AppendEvent(run.ID, e)
 	}
 	m.maybeNotify(run, typ, payload)
+	if m.lifecycle != nil && isLifecycle(typ) {
+		m.lifecycle(run.Info(), typ, payload)
+	}
 }
 
 // maybeNotify fires a push notification for the few user-facing moments.
@@ -347,7 +372,10 @@ func (m *Manager) drive(ctx context.Context, run *Run, prov agentexec.Provider, 
 	case runErr != nil:
 		run.setState(StateFailed)
 		m.publish(run, events.TypeRunFailed, map[string]any{"error": runErr.Error()})
-	case finalRes.ExitCode != 0:
+	case finalRes.ExitCode != 0, finalRes.Failed:
+		// Failed as well as the exit code: kimi exits 0 on a turn that never
+		// reached a model ("LLM not set"), and reading the exit code alone
+		// reported that as "任务完成 ✅" with an empty answer.
 		run.setState(StateFailed)
 		m.publish(run, events.TypeRunFailed, map[string]any{"exit_code": finalRes.ExitCode, "summary": finalRes.Summary})
 	default:
@@ -375,10 +403,7 @@ func (m *Manager) List() []RunInfo {
 	defer m.mu.Unlock()
 	out := make([]RunInfo, 0, len(m.runs))
 	for _, r := range m.runs {
-		st := r.Stat()
-		out = append(out, RunInfo{ID: r.ID, Provider: r.Provider, Prompt: r.Prompt,
-			State: r.State(), Cwd: r.Cwd, UpdatedAt: r.UpdatedAt(),
-			Model: st.Model, MCPs: st.MCPs, Memory: st.Memory, CtxPct: st.CtxPercent})
+		out = append(out, r.Info())
 	}
 	return out
 }
@@ -416,3 +441,12 @@ func (m *Manager) Delete(id string) error {
 
 // Bus exposes the event bus so the server can subscribe to live events.
 func (m *Manager) Bus() *events.Bus { return m.bus }
+
+// HasProvider reports whether a provider of that name can be started.
+func (m *Manager) HasProvider(name string) bool {
+	_, err := m.reg.Get(name)
+	return err == nil
+}
+
+// Providers lists every provider that can be started, sorted.
+func (m *Manager) Providers() []string { return m.reg.Names() }

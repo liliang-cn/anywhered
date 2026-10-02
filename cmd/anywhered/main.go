@@ -16,6 +16,8 @@ import (
 
 	"github.com/mdp/qrterminal/v3"
 
+	"github.com/liliang-cn/agentexec"
+
 	"github.com/liliang-cn/anywhered/internal/checkpoints"
 	"github.com/liliang-cn/anywhered/internal/config"
 	"github.com/liliang-cn/anywhered/internal/events"
@@ -148,12 +150,9 @@ func main() {
 	addr := flag.String("addr", ":47823", "listen address (empty host = dual-stack v4+v6 on the LAN)")
 	flag.Parse()
 
-	reg := provider.LoadFromConfig(map[string]config.ProviderConfig{
-		"echo":        {Enabled: true},
-		"claude-code": {Enabled: true},
-		"codex":       {Enabled: true},
-		"gemini-cli":  {Enabled: true},
-	})
+	// Every agent CLI on PATH, not a fixed three: the daemon runs whatever this
+	// machine has, and agentexec knows how to drive and parse each of them.
+	reg := provider.Discovered(agentexec.Discover(nil))
 	// Persistence: runs survive restarts (as read-only history; resume via
 	// provider session id). Stored under ~/.anywhere/runs.
 	var st *store.Store
@@ -207,7 +206,15 @@ func main() {
 		case oerr != nil:
 			fmt.Printf("openclaw relay DISABLED: %v\n", oerr)
 		case enabled:
-			go openclaw.NewRelay(occfg, ib).Run(context.Background())
+			relay := openclaw.NewRelay(occfg, ib)
+			// Runs the daemon started itself have no hook to report through, so
+			// their start, end and questions are handed to the relay directly.
+			mgr.SetLifecycle(func(run orchestrator.RunInfo, typ string, payload map[string]any) {
+				if ev, ok := openclaw.FromRun(run.ID, run.Provider, run.Cwd, run.Prompt, typ, payload); ok {
+					relay.Feed(ev)
+				}
+			})
+			go relay.Run(context.Background())
 			fmt.Println("openclaw relay enabled (notifications; replies go through the MCP tools)")
 		default:
 			// Say it. A missing config used to disable every notification in
